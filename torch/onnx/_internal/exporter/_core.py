@@ -509,6 +509,80 @@ def _parse_onnx_op(op: torch._ops.OpOverload) -> tuple[str, int]:
     return name, int(opset)
 
 
+def _fill_missing_default_args(
+    target: Any,
+    onnx_function: Any,
+    onnx_args: list[Any],
+    onnx_kwargs: dict[str, Any],
+) -> None:
+    """Fill required ONNX function parameters omitted from FX because they match ATen defaults.
+
+    FX graphs omit trailing arguments that equal their ATen schema defaults (for example,
+    ``aten.amax(self)`` omits ``dim=[]``). When the dispatched ONNX function declares such
+    a parameter as required and accepts it by keyword, supply the ATen schema default so
+    argument binding succeeds.
+    """
+    if not isinstance(target, torch._ops.OpOverload):
+        return
+    op_signature = getattr(onnx_function, "_pt_onnx_signature", None)
+    if op_signature is None:
+        return
+
+    py_callable = getattr(onnx_function, "function", onnx_function)
+    try:
+        py_params: Mapping[str, inspect.Parameter] | None = inspect.signature(
+            py_callable
+        ).parameters
+    except (TypeError, ValueError):
+        py_params = None
+
+    schema_args_by_name: dict[str, torch._C.Argument] | None = None
+    num_pos_args = len(onnx_args)
+    seen_var_positional = False
+    for idx, param in enumerate(op_signature.params):
+        if isinstance(param, ir.schemas.Parameter) and param.variadic:
+            # Variadic parameters consume all remaining positional arguments.
+            seen_var_positional = True
+            continue
+        py_param = py_params.get(param.name) if py_params is not None else None
+        if py_param is not None:
+            if py_param.kind is inspect.Parameter.VAR_POSITIONAL:
+                seen_var_positional = True
+                continue
+            if py_param.kind in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.VAR_KEYWORD,
+            ):
+                continue
+            if py_param.default is not inspect.Parameter.empty:
+                continue
+            is_keyword_only = py_param.kind is inspect.Parameter.KEYWORD_ONLY
+        else:
+            if seen_var_positional and not isinstance(
+                param, ir.schemas.AttributeParameter
+            ):
+                continue
+            is_keyword_only = isinstance(param, ir.schemas.AttributeParameter)
+
+        if (
+            (not is_keyword_only and not seen_var_positional and idx < num_pos_args)
+            or param.name in onnx_kwargs
+            or not param.required
+        ):
+            continue
+        if schema_args_by_name is None:
+            schema_args_by_name = {arg.name: arg for arg in target._schema.arguments}
+        schema_arg = schema_args_by_name.get(param.name)
+        if (
+            schema_arg is not None
+            and schema_arg.has_default_value()
+            and schema_arg.default_value is not None
+        ):
+            onnx_kwargs[param.name] = _convert_fx_arg_to_onnx_arg(
+                schema_arg.default_value, {}, {}
+            )
+
+
 def _handle_call_function_node_with_lowering(
     model: ir.Model,
     node: torch.fx.Node,
@@ -599,6 +673,8 @@ def _handle_call_function_node_with_lowering(
             raise _errors.DispatchError(
                 f"No ONNX function found for {node.target!r}. Failure message: {message}"
             )
+
+        _fill_missing_default_args(node.target, onnx_function, onnx_args, onnx_kwargs)
 
         with onnxscript.evaluator.default_as(
             tracer := _building.OpRecorder(opset, constant_farm)

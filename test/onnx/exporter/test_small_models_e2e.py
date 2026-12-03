@@ -108,6 +108,138 @@ class DynamoExporterTest(common_utils.TestCase, _WithExport):
         onnx_testing.assert_onnx_program(onnx_program)
         self.assertNotIn("Add", [node.op_type for node in onnx_program.model.graph])
 
+    @common_utils.parametrize(
+        "fn",
+        [
+            common_utils.subtest(lambda t: torch.amax(t), name="torch_amax"),
+            common_utils.subtest(lambda t: t.amax(), name="tensor_amax"),
+            common_utils.subtest(
+                lambda t: torch.amax(t, dim=[]), name="amax_empty_dim"
+            ),
+            common_utils.subtest(
+                lambda t: torch.amax(t, keepdim=True), name="amax_keepdim"
+            ),
+            common_utils.subtest(
+                lambda t: torch.amax(t, dim=(0, 1)), name="amax_explicit_dim"
+            ),
+            common_utils.subtest(lambda t: torch.amin(t), name="torch_amin"),
+            common_utils.subtest(lambda t: t.amin(), name="tensor_amin"),
+            common_utils.subtest(
+                lambda t: torch.amin(t, dim=[]), name="amin_empty_dim"
+            ),
+            common_utils.subtest(
+                lambda t: torch.amin(t, keepdim=True), name="amin_keepdim"
+            ),
+            common_utils.subtest(
+                lambda t: torch.amin(t, dim=(0, 1)), name="amin_explicit_dim"
+            ),
+        ],
+    )
+    @common_utils.parametrize("opset_version", [18, 20, 23])
+    def test_amax_amin_without_dim(self, fn, opset_version):
+        class Model(torch.nn.Module):
+            def forward(self, t):
+                return fn(t)
+
+        # Use strictly negative values to ensure reductions do not zero-initialize
+        t = -torch.arange(1, 33, dtype=torch.float32).reshape(4, 8)
+        onnx_program = self.export(Model(), (t,), opset_version=opset_version)
+        onnx.checker.check_model(onnx_program.model_proto)
+        onnx_testing.assert_onnx_program(onnx_program, atol=0, rtol=0)
+
+    @common_utils.parametrize(
+        "dtype",
+        [torch.float32, torch.float64, torch.int64, torch.uint8],
+    )
+    @common_utils.parametrize(
+        "shape",
+        [
+            common_utils.subtest((), name="0d"),
+            common_utils.subtest((5,), name="1d"),
+            common_utils.subtest((2, 3, 4), name="3d"),
+        ],
+    )
+    def test_amax_amin_without_dim_dtypes_and_ranks(self, dtype, shape):
+        class Model(torch.nn.Module):
+            def forward(self, t):
+                return torch.amax(t), torch.amin(t)
+
+        if dtype == torch.uint8:
+            t = (
+                torch.tensor(7, dtype=dtype)
+                if not shape
+                else torch.randint(1, 200, shape, dtype=dtype)
+            )
+        elif dtype == torch.int64:
+            t = (
+                torch.tensor(-7, dtype=dtype)
+                if not shape
+                else torch.randint(-50, -1, shape, dtype=dtype)
+            )
+        else:
+            t = (
+                torch.tensor(-3.5, dtype=dtype)
+                if not shape
+                else (-torch.rand(shape, dtype=dtype) - 1.0)
+            )
+
+        onnx_program = self.export(Model(), (t,), opset_version=18)
+        onnx.checker.check_model(onnx_program.model_proto)
+        onnx_testing.assert_onnx_program(onnx_program, atol=0, rtol=0)
+
+    def test_amax_amin_without_dim_dynamic_shapes_and_cond(self):
+        class Model(torch.nn.Module):
+            def forward(self, t):
+                return torch.cond(
+                    t.sum() > 0,
+                    lambda x: torch.amax(x),
+                    lambda x: torch.amin(x),
+                    (t,),
+                )
+
+        t = torch.randn(4, 8)
+        onnx_program = self.export(
+            Model(),
+            (t,),
+            dynamic_shapes={
+                "t": {0: torch.export.Dim.DYNAMIC, 1: torch.export.Dim.DYNAMIC}
+            },
+            opset_version=18,
+        )
+        onnx.checker.check_model(onnx_program.model_proto)
+        onnx_testing.assert_onnx_program(onnx_program, atol=0, rtol=0)
+        onnx_testing.assert_onnx_program(
+            onnx_program, args=(-torch.rand(3, 5) - 1.0,), atol=0, rtol=0
+        )
+
+    def test_normal_tensor_float_default_std(self):
+        class Model(torch.nn.Module):
+            def forward(self, mean):
+                return torch.normal(mean)
+
+        onnx_program = self.export(Model(), (torch.zeros(2, 3),), opset_version=18)
+        onnx.checker.check_model(onnx_program.model_proto)
+
+    def test_amax_custom_translation_with_var_positional_dim(self):
+        from onnxscript import opset18 as op
+
+        def lower(self, *dim):
+            return op.ReduceMax(self, dim[0] if dim else None, keepdims=0)
+
+        class Model(torch.nn.Module):
+            def forward(self, x):
+                return torch.amax(x)
+
+        x = torch.randn(2, 3, 4)
+        onnx_program = self.export(
+            Model(),
+            (x,),
+            opset_version=18,
+            custom_translation_table={torch.ops.aten.amax.default: lower},
+        )
+        onnx.checker.check_model(onnx_program.model_proto)
+        onnx_testing.assert_onnx_program(onnx_program, atol=0, rtol=0)
+
     def test_onnx_export_conditional(self):
         class CondModel(torch.nn.Module):
             def forward(self, x):

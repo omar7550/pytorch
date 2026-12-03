@@ -11,7 +11,7 @@ import ml_dtypes
 import numpy as np
 
 import torch
-from torch.onnx._internal.exporter import _core
+from torch.onnx._internal.exporter import _core, _registration
 from torch.testing._internal import common_utils
 from torch.testing._internal.common_utils import HardwareClassification
 
@@ -159,6 +159,88 @@ class TorchTensorToFileTest(common_utils.TestCase):
             data = tmp.read()
         self.assertEqual(data, expected_manual)
         self.assertEqual(tensor.tobytes(), expected_manual)
+
+
+class FillMissingDefaultArgsTest(common_utils.TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_fills_omitted_required_aten_default(self):
+        registry = _registration.ONNXRegistry.from_torchlib()
+        for op in (torch.ops.aten.amax.default, torch.ops.aten.amin.default):
+            onnx_fn = registry.get_decomps(op)[0].onnx_function
+            onnx_args = ["symbolic_self"]
+            onnx_kwargs: dict[str, object] = {}
+            _core._fill_missing_default_args(op, onnx_fn, onnx_args, onnx_kwargs)
+            self.assertEqual(onnx_kwargs, {"dim": []})
+
+    def test_does_not_overwrite_explicit_args(self):
+        registry = _registration.ONNXRegistry.from_torchlib()
+        op = torch.ops.aten.amax.default
+        onnx_fn = registry.get_decomps(op)[0].onnx_function
+
+        # Explicit positional dim
+        onnx_kwargs: dict[str, object] = {}
+        _core._fill_missing_default_args(
+            op, onnx_fn, ["symbolic_self", [0]], onnx_kwargs
+        )
+        self.assertEqual(onnx_kwargs, {})
+
+        # Explicit keyword dim
+        onnx_kwargs = {"dim": [1]}
+        _core._fill_missing_default_args(op, onnx_fn, ["symbolic_self"], onnx_kwargs)
+        self.assertEqual(onnx_kwargs, {"dim": [1]})
+
+    def test_skips_none_defaults_and_non_op_targets(self):
+        registry = _registration.ONNXRegistry.from_torchlib()
+        op = torch.ops.aten.tensor.float
+        onnx_fn = registry.get_decomps(op)[0].onnx_function
+        onnx_kwargs: dict[str, object] = {}
+        _core._fill_missing_default_args(op, onnx_fn, [1.0], onnx_kwargs)
+        self.assertNotIn("dtype", onnx_kwargs)
+
+        # Non-OpOverload targets and functions without signatures are untouched
+        _core._fill_missing_default_args(lambda x: x, onnx_fn, ["x"], onnx_kwargs)
+        self.assertEqual(onnx_kwargs, {})
+        _core._fill_missing_default_args(
+            torch.ops.aten.amax.default, lambda x: x, ["x"], onnx_kwargs
+        )
+        self.assertEqual(onnx_kwargs, {})
+
+    def test_skips_var_positional_positional_only_and_var_keyword_params(self):
+        from torch.onnx._internal.exporter import _schemas
+
+        op = torch.ops.aten.amax.default
+
+        def with_var_pos(self, *dim):
+            return self
+
+        def with_pos_only(self, dim, /):
+            return self
+
+        def with_var_kw(self, **dim):
+            return self
+
+        def with_var_pos_and_kwonly(self, *dim, keepdim):
+            return self
+
+        for fn in (with_var_pos, with_pos_only, with_var_kw):
+            fn._pt_onnx_signature = _schemas.op_signature_from_function(
+                fn, domain="custom"
+            )
+            onnx_kwargs: dict[str, object] = {}
+            _core._fill_missing_default_args(op, fn, ["symbolic_self"], onnx_kwargs)
+            self.assertEqual(onnx_kwargs, {})
+
+        with_var_pos_and_kwonly._pt_onnx_signature = (
+            _schemas.op_signature_from_function(
+                with_var_pos_and_kwonly, domain="custom"
+            )
+        )
+        onnx_kwargs = {}
+        _core._fill_missing_default_args(
+            op, with_var_pos_and_kwonly, ["symbolic_self"], onnx_kwargs
+        )
+        self.assertEqual(onnx_kwargs, {"keepdim": False})
 
 
 if __name__ == "__main__":
